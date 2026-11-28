@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { io, Socket } from 'socket.io-client';
 import { FfmpegStreamerService } from './ffmpeg-streamer.service';
+import { OnvifService, OnvifDeviceConfig } from './onvif.service';
 import { exec } from 'child_process';
 import * as net from 'net';
 
@@ -9,7 +10,10 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(GatewaySignalingService.name);
   private socket: Socket;
 
-  constructor(private ffmpegStreamerService: FfmpegStreamerService) { }
+  constructor(
+    private ffmpegStreamerService: FfmpegStreamerService,
+    private onvifService: OnvifService,
+  ) { }
 
   /**
    * Comprueba si el host y puerto RTSP de la cámara (por defecto 554) responden a nivel TCP.
@@ -135,6 +139,128 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
 
       this.socket.emit('cameras-status', results);
     });
+
+    // Descubrimiento ONVIF en la red local (WS-Discovery)
+    this.socket.on('onvif-discover', async (data: { timeoutMs?: number } = {}, ack) => {
+      try {
+        const cameras = await this.onvifService.discoverCameras(data?.timeoutMs || 3500);
+        if (typeof ack === 'function') {
+          ack({ success: true, cameras });
+        }
+      } catch (err) {
+        this.logger.error(`Error en onvif-discover: ${(err as Error).message}`);
+        if (typeof ack === 'function') {
+          ack({ success: false, error: (err as Error).message });
+        }
+      }
+    });
+
+    // Inspección de perfiles RTSP y capacidades ONVIF en una cámara específica
+    this.socket.on(
+      'onvif-inspect',
+      async (
+        data: { host: string; port?: number; username?: string; password?: string },
+        ack,
+      ) => {
+        try {
+          if (!data?.host) {
+            throw new Error('Debe proporcionar la IP o host de la cámara');
+          }
+          const result = await this.onvifService.inspectCamera({
+            host: data.host,
+            port: data.port,
+            username: data.username,
+            password: data.password,
+          });
+          if (typeof ack === 'function') {
+            ack({ success: true, data: result });
+          }
+        } catch (err) {
+          this.logger.warn(`Error en onvif-inspect (${data?.host}): ${(err as Error).message}`);
+          if (typeof ack === 'function') {
+            ack({ success: false, error: (err as Error).message });
+          }
+        }
+      },
+    );
+
+    // Eventos de movimiento ONVIF -> Backend
+    this.onvifService.onMotionEvent = (payload) => {
+      if (this.socket && this.socket.connected) {
+        this.socket.emit('onvif-motion-event', payload);
+      }
+    };
+
+    // Helper uniforme para comandos ONVIF (PTZ, Presets, Snapshot, Mantenimiento)
+    const onvifAction = <T extends { config: OnvifDeviceConfig }>(
+      event: string,
+      handler: (data: T) => Promise<unknown>,
+    ) => {
+      this.socket.on(event, async (data: T, ack) => {
+        try {
+          if (!data?.config?.host) {
+            throw new Error('Configuración ONVIF inválida (falta host)');
+          }
+          const result = await handler(data);
+          if (typeof ack === 'function') {
+            ack({ success: true, data: result });
+          }
+        } catch (err) {
+          this.logger.warn(`Error en ${event} (cámara ${data?.config?.cameraId}): ${(err as Error).message}`);
+          if (typeof ack === 'function') {
+            ack({ success: false, error: (err as Error).message });
+          }
+        }
+      });
+    };
+
+    // Fase 2: Control PTZ y Presets
+    onvifAction<{ config: OnvifDeviceConfig; x?: number; y?: number; zoom?: number }>(
+      'onvif-ptz-move',
+      (d) => this.onvifService.ptzMove(d.config, { x: d.x, y: d.y, zoom: d.zoom }),
+    );
+    onvifAction<{ config: OnvifDeviceConfig }>(
+      'onvif-ptz-stop',
+      (d) => this.onvifService.ptzStop(d.config),
+    );
+    onvifAction<{ config: OnvifDeviceConfig }>(
+      'onvif-ptz-presets',
+      (d) => this.onvifService.ptzGetPresets(d.config),
+    );
+    onvifAction<{ config: OnvifDeviceConfig; presetToken: string }>(
+      'onvif-ptz-goto',
+      (d) => this.onvifService.ptzGotoPreset(d.config, d.presetToken),
+    );
+    onvifAction<{ config: OnvifDeviceConfig; presetName: string }>(
+      'onvif-ptz-set-preset',
+      (d) => this.onvifService.ptzSetPreset(d.config, d.presetName),
+    );
+    onvifAction<{ config: OnvifDeviceConfig; presetToken: string }>(
+      'onvif-ptz-remove-preset',
+      (d) => this.onvifService.ptzRemovePreset(d.config, d.presetToken),
+    );
+    onvifAction<{ config: OnvifDeviceConfig }>(
+      'onvif-ptz-home',
+      (d) => this.onvifService.ptzGotoHome(d.config),
+    );
+
+    // Fase 3: Snapshot, Sincronización horaria, Reinicio y Eventos
+    onvifAction<{ config: OnvifDeviceConfig }>(
+      'onvif-snapshot',
+      (d) => this.onvifService.getSnapshot(d.config),
+    );
+    onvifAction<{ config: OnvifDeviceConfig }>(
+      'onvif-sync-time',
+      (d) => this.onvifService.syncDeviceTime(d.config),
+    );
+    onvifAction<{ config: OnvifDeviceConfig }>(
+      'onvif-reboot',
+      (d) => this.onvifService.rebootDevice(d.config),
+    );
+    onvifAction<{ config: OnvifDeviceConfig; enable: boolean }>(
+      'onvif-motion-toggle',
+      (d) => this.onvifService.toggleMotionEvents(d.config, Boolean(d.enable)),
+    );
   }
 
   onModuleDestroy() {

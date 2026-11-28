@@ -3,6 +3,7 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { FfmpegStreamerService } from './ffmpeg-streamer.service';
 import { GatewaySignalingService } from './gateway-signaling.service';
+import { OnvifService } from './onvif.service';
 
 @Module({
   imports: [],
@@ -10,7 +11,8 @@ import { GatewaySignalingService } from './gateway-signaling.service';
   providers: [
     AppService,
     FfmpegStreamerService,
-    GatewaySignalingService
+    GatewaySignalingService,
+    OnvifService,
   ],
 })
 export class AppModule {}

@@ -1,6 +1,9 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { spawn, execFile, ChildProcess } from 'child_process';
+import { Readable } from 'stream';
+import { AiDetectorService, AiDetectionConfig } from './ai/ai-detector.service';
 
+export type { AiDetectionConfig };
 export type VideoEncoder = 'h264_v4l2m2m' | 'libx264';
 
 export interface VideoQualityConfig {
@@ -13,12 +16,14 @@ export interface VideoQualityConfig {
 @Injectable()
 export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(FfmpegStreamerService.name);
-  private processes = new Map<string, { process: ChildProcess; rtspUrl: string; backendIp: string; videoPort: number; audioPort: number; videoConfig?: VideoQualityConfig }>();
+  private processes = new Map<string, { process: ChildProcess; rtspUrl: string; backendIp: string; videoPort: number; audioPort: number; videoConfig?: VideoQualityConfig; aiConfig?: AiDetectionConfig }>();
   private retryCounts = new Map<string, number>();
   private readonly MAX_RETRIES = 0; // Fail-fast: Notificar al backend para que destruya y recree el PlainTransport sin congelar WebRTC
   private readonly RETRY_DELAY_MS = 3000;
   public onStreamFailed?: (cameraId: string) => void;
   private activeEncoder: VideoEncoder = 'libx264';
+
+  constructor(private readonly aiDetectorService: AiDetectorService) {}
 
   async onModuleInit() {
     await this.resolveVideoEncoder();
@@ -222,6 +227,7 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
     videoPort: number,
     audioPort: number,
     videoConfig?: VideoQualityConfig,
+    aiConfig?: AiDetectionConfig,
   ): Promise<boolean> {
     if (this.processes.has(cameraId)) {
       this.logger.warn(`El stream de la cámara ${cameraId} ya está activo. Deteniéndolo antes de reiniciar.`);
@@ -229,11 +235,14 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
     }
 
     const normalizedCfg = this.normalizeVideoConfig(videoConfig);
+    const aiEnabled = Boolean(aiConfig?.enabled && this.aiDetectorService.isReady());
+    const aiFps = Math.max(1, Math.min(3, Math.round(Number(aiConfig?.fps) || 1)));
+
     this.logger.log(`Analizando flujo RTSP de la cámara ${cameraId} (${rtspUrl})...`);
     const { hasAudio: streamHasAudio, videoCodec, inputFps } = await this.probeStream(rtspUrl);
 
     this.logger.log(
-      `Iniciando FFmpeg para cámara ${cameraId}. Origen: ${videoCodec} (${inputFps ? inputFps.toFixed(2) : '?'} fps), Encoder: [${this.activeEncoder}], Calidad: [${normalizedCfg.resolution === 0 ? 'Nativa' : normalizedCfg.resolution + 'p'} @ objetivo ${normalizedCfg.fps}fps, ${normalizedCfg.bitrateKbps}k, ${normalizedCfg.preset}], Audio: ${streamHasAudio}. Destino: ${backendIp} (V:${videoPort}, A:${audioPort})`
+      `Iniciando FFmpeg para cámara ${cameraId}. Origen: ${videoCodec} (${inputFps ? inputFps.toFixed(2) : '?'} fps), Encoder: [${this.activeEncoder}], Calidad: [${normalizedCfg.resolution === 0 ? 'Nativa' : normalizedCfg.resolution + 'p'} @ objetivo ${normalizedCfg.fps}fps, ${normalizedCfg.bitrateKbps}k, ${normalizedCfg.preset}], Audio: ${streamHasAudio}, IA: ${aiEnabled ? `ON (${aiFps}fps)` : 'OFF'}. Destino: ${backendIp} (V:${videoPort}, A:${audioPort})`
     );
 
     // Construir argumentos dinámicamente según encoder activo, calidad configurada y presencia de audio
@@ -272,16 +281,36 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
+    if (aiEnabled) {
+      // Salida secundaria ligera MJPEG por pipe:3 para inferencia YOLO sin abrir segunda sesión RTSP
+      args.push(
+        '-map', '0:v:0',
+        '-vf', `fps=${aiFps},scale=640:-2`,
+        '-f', 'image2pipe',
+        '-vcodec', 'mjpeg',
+        '-q:v', '5',
+        'pipe:3',
+      );
+    }
+
     args.push('-y');
 
     this.logger.log(`Spawning FFmpeg con argumentos: ffmpeg ${args.join(' ')}`);
-    const ffmpegProcess = spawn('ffmpeg', args);
+    const ffmpegProcess = spawn(
+      'ffmpeg',
+      args,
+      aiEnabled ? { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] } : undefined,
+    );
 
-    ffmpegProcess.stdout.on('data', (data) => {
+    if (aiEnabled && aiConfig && ffmpegProcess.stdio[3]) {
+      this.attachMjpegPipe(cameraId, ffmpegProcess.stdio[3] as Readable, aiConfig);
+    }
+
+    ffmpegProcess.stdout?.on('data', (data) => {
       this.logger.debug(`[FFmpeg-cam-${cameraId}-stdout]: ${data}`);
     });
 
-    ffmpegProcess.stderr.on('data', (data) => {
+    ffmpegProcess.stderr?.on('data', (data) => {
       const msg = data.toString();
       // Filtrar estadísticas ruidosas
       if (!msg.includes('frame=') && !msg.includes('speed=')) {
@@ -291,6 +320,7 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
 
     ffmpegProcess.on('close', (code) => {
       this.logger.warn(`El proceso FFmpeg de la cámara ${cameraId} se cerró con código: ${code}`);
+      this.aiDetectorService.clearCamera(cameraId);
 
       const processInfo = this.processes.get(cameraId);
       this.processes.delete(cameraId);
@@ -312,11 +342,55 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
       videoPort,
       audioPort,
       videoConfig: normalizedCfg,
+      aiConfig,
     });
 
     this.retryCounts.set(cameraId, 0);
 
     return streamHasAudio;
+  }
+
+  /**
+   * Separa fotogramas JPEG individuales (SOI 0xFFD8 .. EOI 0xFFD9) desde pipe:3
+   * y los envía al servicio de detección YOLO.
+   */
+  private attachMjpegPipe(cameraId: string, stream: Readable, aiConfig: AiDetectionConfig) {
+    let buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    const SOI = Buffer.from([0xff, 0xd8]);
+    const EOI = Buffer.from([0xff, 0xd9]);
+    const MAX_BUFFER_BYTES = 2 * 1024 * 1024;
+
+    stream.on('data', (chunk: Buffer) => {
+      buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+
+      if (buffer.length > MAX_BUFFER_BYTES) {
+        buffer = Buffer.alloc(0);
+        return;
+      }
+
+      while (true) {
+        const start = buffer.indexOf(SOI);
+        if (start === -1) {
+          buffer = Buffer.alloc(0);
+          break;
+        }
+        const end = buffer.indexOf(EOI, start + 2);
+        if (end === -1) {
+          if (start > 0) {
+            buffer = buffer.subarray(start);
+          }
+          break;
+        }
+
+        const frame = Buffer.from(buffer.subarray(start, end + 2));
+        buffer = buffer.subarray(end + 2);
+        this.aiDetectorService.submitFrame(cameraId, frame, aiConfig);
+      }
+    });
+
+    stream.on('error', (err) => {
+      this.logger.warn(`[FFmpeg-cam-${cameraId}-pipe3] Error leyendo stream MJPEG: ${err.message}`);
+    });
   }
 
   stopStreaming(cameraId: string) {
@@ -354,17 +428,18 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
 
       this.processes.delete(cameraId);
       this.retryCounts.delete(cameraId);
+      this.aiDetectorService.clearCamera(cameraId);
     }
   }
 
-  private handleRestart(cameraId: string, info: { rtspUrl: string; backendIp: string; videoPort: number; audioPort: number; videoConfig?: VideoQualityConfig }) {
+  private handleRestart(cameraId: string, info: { rtspUrl: string; backendIp: string; videoPort: number; audioPort: number; videoConfig?: VideoQualityConfig; aiConfig?: AiDetectionConfig }) {
     const retries = this.retryCounts.get(cameraId) || 0;
     if (retries < this.MAX_RETRIES) {
       this.retryCounts.set(cameraId, retries + 1);
       this.logger.log(`Reintentando conexión con la cámara ${cameraId} en ${this.RETRY_DELAY_MS / 1000}s... (Intento ${retries + 1}/${this.MAX_RETRIES})`);
       setTimeout(() => {
         if (!this.processes.has(cameraId)) {
-          this.startStreaming(cameraId, info.rtspUrl, info.backendIp, info.videoPort, info.audioPort, info.videoConfig);
+          this.startStreaming(cameraId, info.rtspUrl, info.backendIp, info.videoPort, info.audioPort, info.videoConfig, info.aiConfig);
         }
       }, this.RETRY_DELAY_MS);
     } else {

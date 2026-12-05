@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { io, Socket } from 'socket.io-client';
-import { FfmpegStreamerService, VideoQualityConfig } from './ffmpeg-streamer.service';
+import { FfmpegStreamerService, VideoQualityConfig, AiDetectionConfig } from './ffmpeg-streamer.service';
+import { AiDetectorService } from './ai/ai-detector.service';
 import { exec } from 'child_process';
 import * as net from 'net';
 
@@ -9,7 +10,10 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(GatewaySignalingService.name);
   private socket: Socket;
 
-  constructor(private ffmpegStreamerService: FfmpegStreamerService) { }
+  constructor(
+    private ffmpegStreamerService: FfmpegStreamerService,
+    private aiDetectorService: AiDetectorService,
+  ) { }
 
   /**
    * Comprueba si el host y puerto RTSP de la cámara (por defecto 554) responden a nivel TCP.
@@ -73,9 +77,15 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
       }
     };
 
+    this.aiDetectorService.onDetectionEvent = (payload) => {
+      if (this.socket && this.socket.connected) {
+        this.socket.emit('ai-detection-event', payload);
+      }
+    };
+
     // Escuchar solicitudes de activación de streams de cámara
     this.socket.on('start-rtsp-stream', async (
-      data: { cameraId: string; rtspUrl: string; videoPort: number; audioPort: number; backendIp: string; videoConfig?: VideoQualityConfig },
+      data: { cameraId: string; rtspUrl: string; videoPort: number; audioPort: number; backendIp: string; videoConfig?: VideoQualityConfig; aiConfig?: AiDetectionConfig },
       ack
     ) => {
       this.logger.log(`Recibida orden de inicio de streaming: ${JSON.stringify({ ...data, rtspUrl: '***' })}`);
@@ -97,7 +107,8 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
           backendHost,
           data.videoPort,
           data.audioPort,
-          data.videoConfig
+          data.videoConfig,
+          data.aiConfig,
         );
         if (typeof ack === 'function') {
           ack({ hasAudio });

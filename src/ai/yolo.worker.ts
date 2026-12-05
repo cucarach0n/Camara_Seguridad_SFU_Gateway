@@ -66,6 +66,9 @@ interface WorkerRequest {
 }
 
 const prevGrayFrames = new Map<string, Uint8Array>();
+const tensorFloatData = new Float32Array(3 * MODEL_INPUT_SIZE * MODEL_INPUT_SIZE);
+const INV_255 = 1 / 255.0;
+const PAD_GRAY_NORM = 114 * INV_255;
 let session: ort.InferenceSession | null = null;
 let inputName = 'images';
 let outputName = 'output0';
@@ -101,25 +104,40 @@ function applyClassNms(boxes: RawBox[], iouThreshold: number): RawBox[] {
   return kept;
 }
 
-async function hasMotion(cameraId: string, jpegBuf: Buffer, threshold: number): Promise<boolean> {
+function hasMotionFromRgb(
+  cameraId: string,
+  rawRgb: Buffer,
+  width: number,
+  height: number,
+  threshold: number,
+): boolean {
   if (threshold <= 0) return true;
 
-  const current = await sharp(jpegBuf)
-    .resize(MOTION_W, MOTION_H, { fit: 'fill' })
-    .greyscale()
-    .raw()
-    .toBuffer();
+  const total = MOTION_W * MOTION_H;
+  const current = new Uint8Array(total);
+  const stepX = width / MOTION_W;
+  const stepY = height / MOTION_H;
+
+  let idxOut = 0;
+  for (let y = 0; y < MOTION_H; y++) {
+    const srcRow = Math.min(height - 1, Math.floor(y * stepY)) * width;
+    for (let x = 0; x < MOTION_W; x++) {
+      const srcX = Math.min(width - 1, Math.floor(x * stepX));
+      const rgbIdx = (srcRow + srcX) * 3;
+      // Luma rápida Rec.601 en aritmética entera para evitar una segunda decodificación JPEG
+      current[idxOut++] = (77 * rawRgb[rgbIdx] + 150 * rawRgb[rgbIdx + 1] + 29 * rawRgb[rgbIdx + 2]) >> 8;
+    }
+  }
 
   const previous = prevGrayFrames.get(cameraId);
-  prevGrayFrames.set(cameraId, new Uint8Array(current));
+  prevGrayFrames.set(cameraId, current);
 
-  if (!previous || previous.length !== current.length) {
+  if (!previous || previous.length !== total) {
     // Primer fotograma de la cámara: ejecutar inferencia para inicializar detecciones
     return true;
   }
 
   let changed = 0;
-  const total = current.length;
   for (let i = 0; i < total; i++) {
     if (Math.abs(current[i] - previous[i]) >= MOTION_PIXEL_DELTA) {
       changed++;
@@ -129,16 +147,14 @@ async function hasMotion(cameraId: string, jpegBuf: Buffer, threshold: number): 
   return changed / total >= threshold;
 }
 
-async function runInference(
-  jpegBuf: Buffer,
+async function runInferenceFromRgb(
+  rawRgb: Buffer,
+  origW: number,
+  origH: number,
   allowedClassIds: Set<number>,
   minConfidence: number,
 ): Promise<NormalizedDetection[]> {
   if (!session) return [];
-
-  const meta = await sharp(jpegBuf).metadata();
-  const origW = meta.width || 640;
-  const origH = meta.height || 360;
 
   // Letterbox preservando relación de aspecto a 640x640
   const scale = Math.min(MODEL_INPUT_SIZE / origW, MODEL_INPUT_SIZE / origH);
@@ -147,29 +163,47 @@ async function runInference(
   const padX = Math.floor((MODEL_INPUT_SIZE - resizedW) / 2);
   const padY = Math.floor((MODEL_INPUT_SIZE - resizedH) / 2);
 
-  const { data: rgbBuffer } = await sharp(jpegBuf)
-    .resize(resizedW, resizedH, { fit: 'fill' })
-    .extend({
-      top: padY,
-      bottom: MODEL_INPUT_SIZE - resizedH - padY,
-      left: padX,
-      right: MODEL_INPUT_SIZE - resizedW - padX,
-      background: { r: 114, g: 114, b: 114 },
-    })
-    .removeAlpha()
-    .raw()
-    .toBuffer({ resolveWithObject: true });
-
   const planeSize = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
-  const floatData = new Float32Array(3 * planeSize);
-  for (let i = 0; i < planeSize; i++) {
-    const idx = i * 3;
-    floatData[i] = rgbBuffer[idx] / 255.0;
-    floatData[planeSize + i] = rgbBuffer[idx + 1] / 255.0;
-    floatData[2 * planeSize + i] = rgbBuffer[idx + 2] / 255.0;
+
+  if (resizedW === origW && resizedH === origH) {
+    // Ruta rápida (0 copias/resizes extra en sharp): pipe:3 ya entrega 640px de ancho
+    tensorFloatData.fill(PAD_GRAY_NORM);
+    for (let y = 0; y < origH; y++) {
+      const dstRow = (padY + y) * MODEL_INPUT_SIZE + padX;
+      const srcRow = y * origW;
+      for (let x = 0; x < origW; x++) {
+        const srcIdx = (srcRow + x) * 3;
+        const dstIdx = dstRow + x;
+        tensorFloatData[dstIdx] = rawRgb[srcIdx] * INV_255;
+        tensorFloatData[planeSize + dstIdx] = rawRgb[srcIdx + 1] * INV_255;
+        tensorFloatData[2 * planeSize + dstIdx] = rawRgb[srcIdx + 2] * INV_255;
+      }
+    }
+  } else {
+    // Respaldo si el frame no viene escalado a 640x<=640 (sigue sin re-decodificar JPEG)
+    const { data: rgbBuffer } = await sharp(rawRgb, {
+      raw: { width: origW, height: origH, channels: 3 },
+    })
+      .resize(resizedW, resizedH, { fit: 'fill' })
+      .extend({
+        top: padY,
+        bottom: MODEL_INPUT_SIZE - resizedH - padY,
+        left: padX,
+        right: MODEL_INPUT_SIZE - resizedW - padX,
+        background: { r: 114, g: 114, b: 114 },
+      })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    for (let i = 0; i < planeSize; i++) {
+      const idx = i * 3;
+      tensorFloatData[i] = rgbBuffer[idx] * INV_255;
+      tensorFloatData[planeSize + i] = rgbBuffer[idx + 1] * INV_255;
+      tensorFloatData[2 * planeSize + i] = rgbBuffer[idx + 2] * INV_255;
+    }
   }
 
-  const inputTensor = new ort.Tensor('float32', floatData, [1, 3, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE]);
+  const inputTensor = new ort.Tensor('float32', tensorFloatData, [1, 3, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE]);
   const results = await session.run({ [inputName]: inputTensor });
   const output = results[outputName];
   if (!output) return [];
@@ -242,7 +276,7 @@ async function init() {
   try {
     session = await ort.InferenceSession.create(modelPath, {
       executionProviders: ['cpu'],
-      intraOpNumThreads: Math.max(1, threads || 2),
+      intraOpNumThreads: Math.max(1, threads || 3),
       interOpNumThreads: 1,
       graphOptimizationLevel: 'all',
     });
@@ -264,7 +298,19 @@ parentPort?.on('message', async (msg: WorkerRequest) => {
     const start = Date.now();
     try {
       const buf = Buffer.from(msg.jpegBuffer);
-      const motionOk = await hasMotion(msg.cameraId, buf, msg.motionThreshold ?? 0.015);
+      // Decodificar el JPEG una sola vez a RGB crudo para movimiento + inferencia
+      const { data: rawRgb, info } = await sharp(buf)
+        .removeAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+
+      const motionOk = hasMotionFromRgb(
+        msg.cameraId,
+        rawRgb,
+        info.width,
+        info.height,
+        msg.motionThreshold ?? 0.015,
+      );
       if (!motionOk) {
         parentPort?.postMessage({
           type: 'result',
@@ -287,7 +333,13 @@ parentPort?.on('message', async (msg: WorkerRequest) => {
         if (idx !== -1) allowedSet.add(idx);
       }
 
-      const detections = await runInference(buf, allowedSet, msg.minConfidence ?? 0.5);
+      const detections = await runInferenceFromRgb(
+        rawRgb,
+        info.width,
+        info.height,
+        allowedSet,
+        msg.minConfidence ?? 0.5,
+      );
       parentPort?.postMessage({
         type: 'result',
         requestId: msg.requestId,

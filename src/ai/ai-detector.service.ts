@@ -99,7 +99,7 @@ export class AiDetectorService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    const threads = Math.max(1, Number(process.env.AI_THREADS || 2));
+    const threads = Math.max(1, Number(process.env.AI_THREADS || 3));
     this.logger.log(`Iniciando worker YOLO11n ONNX (${modelPath}, threads=${threads})...`);
 
     try {

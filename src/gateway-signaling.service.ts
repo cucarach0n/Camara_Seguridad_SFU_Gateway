@@ -83,6 +83,12 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
       }
     };
 
+    this.aiDetectorService.onLiveBoxes = (payload) => {
+      if (this.socket && this.socket.connected) {
+        this.socket.emit('ai-live-boxes', payload);
+      }
+    };
+
     // Escuchar solicitudes de activación de streams de cámara
     this.socket.on('start-rtsp-stream', async (
       data: { cameraId: string; rtspUrl: string; videoPort: number; audioPort: number; backendIp: string; videoConfig?: VideoQualityConfig; aiConfig?: AiDetectionConfig },

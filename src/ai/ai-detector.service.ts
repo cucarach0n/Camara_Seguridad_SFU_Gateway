@@ -17,6 +17,12 @@ export interface DetectedObjectPayload {
   bbox: [number, number, number, number];
 }
 
+export interface AiLiveBoxesPayload {
+  cameraId: string;
+  timestamp: number;
+  boxes: DetectedObjectPayload[];
+}
+
 export interface AiDetectionEventPayload {
   eventKey: string;
   isUpdate: boolean;
@@ -65,11 +71,14 @@ export class AiDetectorService implements OnModuleInit, OnModuleDestroy {
 
   // Ventanas de agrupación (coalescing) por cámara y clase
   private activeEpisodes = new Map<string, ActiveEpisode>();
+  // Rastrea si la cámara tenía cajas activas en vivo para emitir limpieza inmediata al desaparecer
+  private hadLiveBoxes = new Map<string, boolean>();
 
   private readonly motionThreshold = Math.max(0, Number(process.env.AI_MOTION_THRESHOLD ?? 0.015));
   private readonly cooldownMs = Math.max(3, Number(process.env.AI_COOLDOWN_SEC ?? 15)) * 1000;
 
   public onDetectionEvent?: (payload: AiDetectionEventPayload) => void;
+  public onLiveBoxes?: (payload: AiLiveBoxesPayload) => void;
 
   async onModuleInit() {
     const rawModelPath = process.env.AI_MODEL_PATH || './models/yolo11n.onnx';
@@ -145,6 +154,15 @@ export class AiDetectorService implements OnModuleInit, OnModuleDestroy {
   clearCamera(cameraId: string) {
     this.pendingFrames.delete(cameraId);
 
+    if (this.hadLiveBoxes.get(cameraId)) {
+      this.hadLiveBoxes.delete(cameraId);
+      this.onLiveBoxes?.({
+        cameraId,
+        timestamp: Date.now(),
+        boxes: [],
+      });
+    }
+
     for (const [key, ep] of this.activeEpisodes.entries()) {
       if (ep.cameraId === cameraId) {
         clearTimeout(ep.closeTimer);
@@ -202,8 +220,24 @@ export class AiDetectorService implements OnModuleInit, OnModuleDestroy {
 
       if (msg.error) {
         this.logger.warn(`[YOLO cam-${msg.cameraId}] Error en inferencia: ${msg.error}`);
-      } else if (current && Array.isArray(msg.detections) && msg.detections.length > 0) {
-        this.processDetections(current.job.cameraId, msg.detections, current.job.jpegBuffer);
+      } else if (current) {
+        const camId = current.job.cameraId;
+        if (Array.isArray(msg.detections) && msg.detections.length > 0) {
+          this.hadLiveBoxes.set(camId, true);
+          this.onLiveBoxes?.({
+            cameraId: camId,
+            timestamp: Date.now(),
+            boxes: msg.detections,
+          });
+          this.processDetections(camId, msg.detections, current.job.jpegBuffer);
+        } else if (!msg.skippedByMotion && this.hadLiveBoxes.get(camId)) {
+          this.hadLiveBoxes.set(camId, false);
+          this.onLiveBoxes?.({
+            cameraId: camId,
+            timestamp: Date.now(),
+            boxes: [],
+          });
+        }
       }
 
       this.dispatchNext();

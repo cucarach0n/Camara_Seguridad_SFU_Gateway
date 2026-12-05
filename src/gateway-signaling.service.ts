@@ -1,6 +1,6 @@
 import { Injectable, Logger, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { io, Socket } from 'socket.io-client';
-import { FfmpegStreamerService } from './ffmpeg-streamer.service';
+import { FfmpegStreamerService, VideoQualityConfig } from './ffmpeg-streamer.service';
 import { exec } from 'child_process';
 import * as net from 'net';
 
@@ -75,10 +75,10 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
 
     // Escuchar solicitudes de activación de streams de cámara
     this.socket.on('start-rtsp-stream', async (
-      data: { cameraId: string; rtspUrl: string; videoPort: number; audioPort: number; backendIp: string },
+      data: { cameraId: string; rtspUrl: string; videoPort: number; audioPort: number; backendIp: string; videoConfig?: VideoQualityConfig },
       ack
     ) => {
-      this.logger.log(`Recibida orden de inicio de streaming: ${JSON.stringify(data)}`);
+      this.logger.log(`Recibida orden de inicio de streaming: ${JSON.stringify({ ...data, rtspUrl: '***' })}`);
 
       let backendHost = data.backendIp || '127.0.0.1';
       if (backendHost === '0.0.0.0' && process.env.BACKEND_URL) {
@@ -96,7 +96,8 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
           data.rtspUrl,
           backendHost,
           data.videoPort,
-          data.audioPort
+          data.audioPort,
+          data.videoConfig
         );
         if (typeof ack === 'function') {
           ack({ hasAudio });

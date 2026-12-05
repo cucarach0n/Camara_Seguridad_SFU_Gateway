@@ -68,7 +68,8 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
     });
 
     this.socket.on('disconnect', (reason) => {
-      this.logger.warn(`Desconectado del backend principal: ${reason}`);
+      this.logger.warn(`Desconectado del backend principal: ${reason}. Deteniendo streams FFmpeg activos para evitar envíos huérfanos.`);
+      this.ffmpegStreamerService.stopAllStreams();
     });
 
     this.ffmpegStreamerService.onStreamFailed = (cameraId) => {
@@ -107,7 +108,7 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
         }
       }
       try {
-        const hasAudio = await this.ffmpegStreamerService.startStreaming(
+        const result = await this.ffmpegStreamerService.startStreaming(
           data.cameraId,
           data.rtspUrl,
           backendHost,
@@ -117,7 +118,7 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
           data.aiConfig,
         );
         if (typeof ack === 'function') {
-          ack({ hasAudio });
+          ack(result);
         }
       } catch (err) {
         this.logger.error(`Error al iniciar stream de cámara ${data.cameraId}:`, err);

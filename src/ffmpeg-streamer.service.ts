@@ -17,11 +17,18 @@ export interface VideoQualityConfig {
 export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(FfmpegStreamerService.name);
   private processes = new Map<string, { process: ChildProcess; rtspUrl: string; backendIp: string; videoPort: number; audioPort: number; videoConfig?: VideoQualityConfig; aiConfig?: AiDetectionConfig }>();
+  private streamGenerations = new Map<string, number>();
+  private probeCache = new Map<string, { hasAudio: boolean; videoCodec: string; inputFps: number; rtspUrl: string }>();
+  private preferredTransport = new Map<string, 'tcp' | 'udp'>();
   private retryCounts = new Map<string, number>();
   private readonly MAX_RETRIES = 0; // Fail-fast: Notificar al backend para que destruya y recree el PlainTransport sin congelar WebRTC
   private readonly RETRY_DELAY_MS = 3000;
   public onStreamFailed?: (cameraId: string) => void;
   private activeEncoder: VideoEncoder = 'libx264';
+
+  private maskRtspUrl(url: string): string {
+    return url.replace(/(rtsp:\/\/)([^/@\s]+)@/gi, '$1***@');
+  }
 
   constructor(private readonly aiDetectorService: AiDetectorService) {}
 
@@ -177,22 +184,34 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Analiza en una sola conexión RTSP si hay audio, el códec de video y los FPS reales de la cámara.
+   * Si ffprobe falla temporalmente, reutiliza el último perfil válido en caché para no perder el audio.
    */
-  private async probeStream(rtspUrl: string): Promise<{ hasAudio: boolean; videoCodec: string; inputFps: number }> {
+  private async probeStream(cameraId: string, rtspUrl: string): Promise<{ hasAudio: boolean; videoCodec: string; inputFps: number }> {
     return new Promise((resolve) => {
       const args = [
         '-rtsp_transport', 'tcp',
+        '-timeout', '5000000',
         '-v', 'error',
         '-show_entries', 'stream=codec_type,codec_name,avg_frame_rate,r_frame_rate',
         '-of', 'json',
         rtspUrl,
       ];
-      this.logger.log(`Probing RTSP stream (TCP): ffprobe ${args.join(' ')}`);
+      const safeArgs = args.map((a) => (a === rtspUrl ? this.maskRtspUrl(a) : a));
+      this.logger.log(`Probing RTSP stream (TCP): ffprobe ${safeArgs.join(' ')}`);
 
-      execFile('ffprobe', args, { timeout: 8000 }, (err, stdout) => {
+      const fallback = () => {
+        const cached = this.probeCache.get(cameraId);
+        if (cached && cached.rtspUrl === rtspUrl) {
+          this.logger.warn(`FFprobe falló/timeout para cámara ${cameraId}. Reutilizando último perfil válido en caché (video=${cached.videoCodec}, fps=${cached.inputFps.toFixed(2)}, audio=${cached.hasAudio}).`);
+          return { hasAudio: cached.hasAudio, videoCodec: cached.videoCodec, inputFps: cached.inputFps };
+        }
+        return { hasAudio: false, videoCodec: 'h264', inputFps: 0 };
+      };
+
+      execFile('ffprobe', args, { timeout: 7000 }, (err, stdout) => {
         if (err) {
-          this.logger.warn(`FFprobe falló o superó el tiempo límite. Usando fallback (h264, sin audio): ${err.message}`);
-          resolve({ hasAudio: false, videoCodec: 'h264', inputFps: 0 });
+          this.logger.warn(`FFprobe falló o superó el tiempo límite para cámara ${cameraId}: ${this.maskRtspUrl(err.message)}`);
+          resolve(fallback());
           return;
         }
         try {
@@ -211,10 +230,11 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
           const rawFps = parseFraction(videoStream?.r_frame_rate);
           const inputFps = avgFps > 1 && avgFps <= 60 ? avgFps : (rawFps > 1 && rawFps <= 60 ? rawFps : 0);
 
+          this.probeCache.set(cameraId, { hasAudio, videoCodec, inputFps, rtspUrl });
           this.logger.log(`Resultado FFprobe: video=${videoCodec}, fps=${inputFps ? inputFps.toFixed(2) : 'desconocido'}, audio=${hasAudio}`);
           resolve({ hasAudio, videoCodec, inputFps });
         } catch {
-          resolve({ hasAudio: false, videoCodec: 'h264', inputFps: 0 });
+          resolve(fallback());
         }
       });
     });
@@ -228,27 +248,46 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
     audioPort: number,
     videoConfig?: VideoQualityConfig,
     aiConfig?: AiDetectionConfig,
-  ): Promise<boolean> {
-    if (this.processes.has(cameraId)) {
-      this.logger.warn(`El stream de la cámara ${cameraId} ya está activo. Deteniéndolo antes de reiniciar.`);
-      this.stopStreaming(cameraId);
+  ): Promise<{ hasAudio: boolean; superseded?: boolean }> {
+    const camIdStr = String(cameraId);
+    // Token de generación para invalidar cualquier arranque/ffprobe anterior que quede rezagado
+    const myGen = (this.streamGenerations.get(camIdStr) || 0) + 1;
+    this.streamGenerations.set(camIdStr, myGen);
+
+    if (this.processes.has(camIdStr)) {
+      this.logger.warn(`El stream de la cámara ${camIdStr} ya está activo. Deteniéndolo antes de reiniciar.`);
+      this.terminateProcess(camIdStr);
     }
 
     const normalizedCfg = this.normalizeVideoConfig(videoConfig);
     const aiEnabled = Boolean(aiConfig?.enabled && this.aiDetectorService.isReady());
     const aiFps = Math.max(1, Math.min(3, Math.round(Number(aiConfig?.fps) || 1)));
 
-    this.logger.log(`Analizando flujo RTSP de la cámara ${cameraId} (${rtspUrl})...`);
-    const { hasAudio: streamHasAudio, videoCodec, inputFps } = await this.probeStream(rtspUrl);
+    this.logger.log(`Analizando flujo RTSP de la cámara ${camIdStr} (${this.maskRtspUrl(rtspUrl)})...`);
+    const { hasAudio: streamHasAudio, videoCodec, inputFps } = await this.probeStream(camIdStr, rtspUrl);
+
+    // Si llegó otra orden de inicio o una detención mientras corría ffprobe, abortar para no crear procesos zombis
+    if (this.streamGenerations.get(camIdStr) !== myGen) {
+      this.logger.warn(`Orden de inicio para cámara ${camIdStr} reemplazada/cancelada durante ffprobe (gen ${myGen}). Abortando spawn.`);
+      return { hasAudio: false, superseded: true };
+    }
+
+    // Doble verificación de seguridad por si existiera un proceso remanente
+    if (this.processes.has(camIdStr)) {
+      this.terminateProcess(camIdStr);
+    }
+
+    const defaultTransport: 'tcp' | 'udp' = (process.env.RTSP_TRANSPORT || 'tcp').toLowerCase() === 'udp' ? 'udp' : 'tcp';
+    const rtspTransport: 'tcp' | 'udp' = this.preferredTransport.get(camIdStr) || defaultTransport;
 
     this.logger.log(
-      `Iniciando FFmpeg para cámara ${cameraId}. Origen: ${videoCodec} (${inputFps ? inputFps.toFixed(2) : '?'} fps), Encoder: [${this.activeEncoder}], Calidad: [${normalizedCfg.resolution === 0 ? 'Nativa' : normalizedCfg.resolution + 'p'} @ objetivo ${normalizedCfg.fps}fps, ${normalizedCfg.bitrateKbps}k, ${normalizedCfg.preset}], Audio: ${streamHasAudio}, IA: ${aiEnabled ? `ON (${aiFps}fps)` : 'OFF'}. Destino: ${backendIp} (V:${videoPort}, A:${audioPort})`
+      `Iniciando FFmpeg para cámara ${camIdStr}. Origen: ${videoCodec} (${inputFps ? inputFps.toFixed(2) : '?'} fps), Transporte RTSP: [${rtspTransport.toUpperCase()}], Encoder: [${this.activeEncoder}], Calidad: [${normalizedCfg.resolution === 0 ? 'Nativa' : normalizedCfg.resolution + 'p'} @ objetivo ${normalizedCfg.fps}fps, ${normalizedCfg.bitrateKbps}k, ${normalizedCfg.preset}], Audio: ${streamHasAudio}, IA: ${aiEnabled ? `ON (${aiFps}fps)` : 'OFF'}. Destino: ${backendIp} (V:${videoPort}, A:${audioPort})`
     );
 
-    // Construir argumentos dinámicamente según encoder activo, calidad configurada y presencia de audio
+    // Construir argumentos dinámicamente según transporte RTSP, encoder activo, calidad configurada y presencia de audio
     const args = [
-      '-rtsp_transport', 'tcp',
-      '-buffer_size', '4096000', // Buffer de 4MB para absorber ráfagas de I-frames y evitar CSeq desync
+      '-rtsp_transport', rtspTransport,
+      '-buffer_size', '4096000', // Buffer de 4MB para absorber ráfagas de I-frames (aplica especialmente en UDP)
       '-timeout', '10000000', // 10s timeout de lectura/conexión
       '-probesize', '2000000', // 2MB probesize para arranque rápido manteniendo SPS/PPS
       '-analyzeduration', '2000000', // 2s máximo de análisis inicial
@@ -283,7 +322,7 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
 
     if (aiEnabled) {
       // Salida secundaria MJPEG HD (hasta 720p) por pipe:3 para inferencia YOLO y galería de imágenes nítida.
-      // - select + -vsync vfr elimina el lookahead de vf_fps y descarta frames antes de escalar.
+      // - select + -fps_mode vfr elimina el lookahead de vf_fps y descarta frames antes de escalar.
       // - scale='min(1280,iw)':-2 entrega 1280x720 en cámaras HD sin reescalar cámaras de menor resolución.
       // - -threads 1 evita la cola de frame-threading del encoder mjpeg (ahorra 1 intervalo completo).
       // - -flush_packets 1 fuerza entrega inmediata del JPEG por pipe:3 sin retención en libavformat.
@@ -291,7 +330,7 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
       args.push(
         '-map', '0:v:0',
         '-vf', `select='isnan(prev_selected_t)+gte(t-prev_selected_t,${minIntervalSec})',scale='min(1280,iw)':-2`,
-        '-vsync', 'vfr',
+        '-fps_mode', 'vfr',
         '-threads', '1',
         '-flush_packets', '1',
         '-f', 'image2pipe',
@@ -303,7 +342,8 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
 
     args.push('-y');
 
-    this.logger.log(`Spawning FFmpeg con argumentos: ffmpeg ${args.join(' ')}`);
+    const safeArgs = args.map((a) => (a === rtspUrl ? this.maskRtspUrl(a) : a));
+    this.logger.log(`Spawning FFmpeg con argumentos: ffmpeg ${safeArgs.join(' ')}`);
     const ffmpegProcess = spawn(
       'ffmpeg',
       args,
@@ -311,39 +351,63 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
     );
 
     if (aiEnabled && aiConfig && ffmpegProcess.stdio[3]) {
-      this.attachMjpegPipe(cameraId, ffmpegProcess.stdio[3] as Readable, aiConfig);
+      this.attachMjpegPipe(camIdStr, ffmpegProcess.stdio[3] as Readable, aiConfig);
     }
 
     ffmpegProcess.stdout?.on('data', (data) => {
-      this.logger.debug(`[FFmpeg-cam-${cameraId}-stdout]: ${data}`);
+      this.logger.debug(`[FFmpeg-cam-${camIdStr}-stdout]: ${data}`);
     });
+
+    let sawCseqDesync = false;
+    let receivedFrames = false;
+    const spawnedAt = Date.now();
 
     ffmpegProcess.stderr?.on('data', (data) => {
       const msg = data.toString();
-      // Filtrar estadísticas ruidosas
+      if (msg.includes('frame=')) {
+        receivedFrames = true;
+      }
+      if (/CSeq\s+\d+\s+expected/i.test(msg)) {
+        sawCseqDesync = true;
+      }
+      // Filtrar estadísticas ruidosas y enmascarar credenciales RTSP
       if (!msg.includes('frame=') && !msg.includes('speed=')) {
-        this.logger.warn(`[FFmpeg-cam-${cameraId}]: ${msg.trim()}`);
+        this.logger.warn(`[FFmpeg-cam-${camIdStr}]: ${this.maskRtspUrl(msg.trim())}`);
       }
     });
 
-    ffmpegProcess.on('close', (code) => {
-      this.logger.warn(`El proceso FFmpeg de la cámara ${cameraId} se cerró con código: ${code}`);
-      this.aiDetectorService.clearCamera(cameraId);
+    ffmpegProcess.on('close', (code, signal) => {
+      this.logger.warn(`El proceso FFmpeg de la cámara ${camIdStr} se cerró con código: ${code}${signal ? ` (señal: ${signal})` : ''}`);
 
-      const processInfo = this.processes.get(cameraId);
-      this.processes.delete(cameraId);
+      const processInfo = this.processes.get(camIdStr);
+      // Solo actuar si el proceso que acaba de cerrar sigue siendo el proceso activo registrado
+      if (processInfo && processInfo.process === ffmpegProcess) {
+        this.aiDetectorService.clearCamera(camIdStr);
+        this.processes.delete(camIdStr);
 
-      if (processInfo) {
+        // Fallback adaptativo TCP <-> UDP para cámaras con desincronización de CSeq (ej. EZVIZ/Hikvision)
+        if (rtspTransport === 'tcp' && sawCseqDesync) {
+          this.preferredTransport.set(camIdStr, 'udp');
+          this.logger.warn(
+            `Desincronización RTSP CSeq detectada en TCP para cámara ${camIdStr}. Se usará transporte UDP en la próxima reconexión para aislar el canal de control.`
+          );
+        } else if (rtspTransport === 'udp' && !receivedFrames && Date.now() - spawnedAt < 15000) {
+          this.preferredTransport.set(camIdStr, 'tcp');
+          this.logger.warn(
+            `Transporte UDP no recibió fotogramas en cámara ${camIdStr}. Revirtiendo automáticamente a TCP.`
+          );
+        }
+
         // Cierre no intencional (stopStreaming no fue llamado). Intentar recuperación.
-        this.handleRestart(cameraId, processInfo);
+        this.handleRestart(camIdStr, processInfo);
       }
     });
 
     ffmpegProcess.on('error', (err) => {
-      this.logger.error(`Error en el proceso FFmpeg de la cámara ${cameraId}:`, err);
+      this.logger.error(`Error en el proceso FFmpeg de la cámara ${camIdStr}:`, err);
     });
 
-    this.processes.set(cameraId, {
+    this.processes.set(camIdStr, {
       process: ffmpegProcess,
       rtspUrl,
       backendIp,
@@ -353,9 +417,9 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
       aiConfig,
     });
 
-    this.retryCounts.set(cameraId, 0);
+    this.retryCounts.set(camIdStr, 0);
 
-    return streamHasAudio;
+    return { hasAudio: streamHasAudio };
   }
 
   /**
@@ -401,43 +465,52 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  stopStreaming(cameraId: string) {
+  private terminateProcess(cameraId: string) {
     const processInfo = this.processes.get(cameraId);
-    if (processInfo) {
-      this.logger.log(`Deteniendo stream de la cámara: ${cameraId}`);
+    if (!processInfo) return;
 
-      // 1. Intentar salida limpia enviando 'q' a stdin para que FFmpeg envíe RTSP TEARDOWN a la cámara
-      try {
-        if (processInfo.process.stdin && processInfo.process.stdin.writable) {
-          processInfo.process.stdin.write('q');
-        }
-      } catch (e) {
-        // ignore
+    const proc = processInfo.process;
+    this.logger.log(`Deteniendo stream de la cámara: ${cameraId}`);
+
+    // Quitar inmediatamente del mapa para que su evento 'close' se reconozca como intencional
+    this.processes.delete(cameraId);
+    this.retryCounts.delete(cameraId);
+    this.aiDetectorService.clearCamera(cameraId);
+
+    // 1. Intentar salida limpia enviando 'q' a stdin para que FFmpeg envíe RTSP TEARDOWN a la cámara
+    try {
+      if (proc.stdin && proc.stdin.writable) {
+        proc.stdin.write('q');
       }
-
-      // 2. Enviar SIGTERM tras un breve margen si sigue vivo
-      setTimeout(() => {
-        try {
-          if (this.processes.has(cameraId) || !processInfo.process.killed) {
-            processInfo.process.kill('SIGTERM');
-          }
-        } catch (e) { }
-      }, 300);
-
-      // 3. Forzar SIGKILL de seguridad a los 3 segundos
-      setTimeout(() => {
-        if (this.processes.has(cameraId)) {
-          this.logger.warn(`FFmpeg de cámara ${cameraId} no respondió a cierre limpio, forzando SIGKILL`);
-          try {
-            processInfo.process.kill('SIGKILL');
-          } catch (e) { }
-        }
-      }, 3000);
-
-      this.processes.delete(cameraId);
-      this.retryCounts.delete(cameraId);
-      this.aiDetectorService.clearCamera(cameraId);
+    } catch {
+      // ignore
     }
+
+    // 2. Enviar SIGTERM solo si el proceso realmente sigue vivo (exitCode === null && signalCode === null)
+    setTimeout(() => {
+      try {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          proc.kill('SIGTERM');
+        }
+      } catch { }
+    }, 500);
+
+    // 3. Forzar SIGKILL de seguridad a los 3 segundos si aún no ha salido
+    setTimeout(() => {
+      try {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          this.logger.warn(`FFmpeg de cámara ${cameraId} no respondió a cierre limpio, forzando SIGKILL`);
+          proc.kill('SIGKILL');
+        }
+      } catch { }
+    }, 3000);
+  }
+
+  stopStreaming(cameraId: string) {
+    const camIdStr = String(cameraId);
+    // Invalidar también cualquier ffprobe en curso para esta cámara
+    this.streamGenerations.set(camIdStr, (this.streamGenerations.get(camIdStr) || 0) + 1);
+    this.terminateProcess(camIdStr);
   }
 
   private handleRestart(cameraId: string, info: { rtspUrl: string; backendIp: string; videoPort: number; audioPort: number; videoConfig?: VideoQualityConfig; aiConfig?: AiDetectionConfig }) {

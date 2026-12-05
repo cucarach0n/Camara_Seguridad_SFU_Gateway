@@ -282,20 +282,21 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (aiEnabled) {
-      // Salida secundaria ligera MJPEG por pipe:3 para inferencia YOLO sin abrir segunda sesión RTSP.
+      // Salida secundaria MJPEG HD (hasta 720p) por pipe:3 para inferencia YOLO y galería de imágenes nítida.
       // - select + -vsync vfr elimina el lookahead de vf_fps y descarta frames antes de escalar.
+      // - scale='min(1280,iw)':-2 entrega 1280x720 en cámaras HD sin reescalar cámaras de menor resolución.
       // - -threads 1 evita la cola de frame-threading del encoder mjpeg (ahorra 1 intervalo completo).
       // - -flush_packets 1 fuerza entrega inmediata del JPEG por pipe:3 sin retención en libavformat.
       const minIntervalSec = (1 / aiFps).toFixed(4);
       args.push(
         '-map', '0:v:0',
-        '-vf', `select='isnan(prev_selected_t)+gte(t-prev_selected_t,${minIntervalSec})',scale=640:-2`,
+        '-vf', `select='isnan(prev_selected_t)+gte(t-prev_selected_t,${minIntervalSec})',scale='min(1280,iw)':-2`,
         '-vsync', 'vfr',
         '-threads', '1',
         '-flush_packets', '1',
         '-f', 'image2pipe',
         '-vcodec', 'mjpeg',
-        '-q:v', '7',
+        '-q:v', '5',
         'pipe:3',
       );
     }

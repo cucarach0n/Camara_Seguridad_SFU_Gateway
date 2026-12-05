@@ -34,7 +34,7 @@ export interface AiDetectionEventPayload {
   bboxes: Array<[number, number, number, number]>;
   detectedAt: string;
   endedAt: string;
-  snapshotBase64?: string;
+  snapshotBuffer?: Buffer;
 }
 
 interface ActiveEpisode {
@@ -47,7 +47,7 @@ interface ActiveEpisode {
   maxConfidence: number;
   maxCount: number;
   bestBboxes: Array<[number, number, number, number]>;
-  bestSnapshotBase64?: string;
+  bestSnapshotBuffer?: Buffer;
   closeTimer: NodeJS.Timeout;
 }
 
@@ -259,8 +259,6 @@ export class AiDetectorService implements OnModuleInit, OnModuleDestroy {
       byClass.set(det.label, list);
     }
 
-    const snapshotBase64 = jpegBuffer.toString('base64');
-
     for (const [label, items] of byClass.entries()) {
       const episodeKey = `${cameraId}:${label}`;
       const topConfidence = Math.max(...items.map((i) => i.confidence));
@@ -278,7 +276,7 @@ export class AiDetectorService implements OnModuleInit, OnModuleDestroy {
         if (topConfidence > existing.maxConfidence) {
           existing.maxConfidence = topConfidence;
           existing.bestBboxes = bboxes;
-          existing.bestSnapshotBase64 = snapshotBase64;
+          existing.bestSnapshotBuffer = jpegBuffer;
         }
         existing.closeTimer = setTimeout(() => {
           this.activeEpisodes.delete(episodeKey);
@@ -296,7 +294,7 @@ export class AiDetectorService implements OnModuleInit, OnModuleDestroy {
           maxConfidence: topConfidence,
           maxCount: count,
           bestBboxes: bboxes,
-          bestSnapshotBase64: snapshotBase64,
+          bestSnapshotBuffer: jpegBuffer,
           closeTimer: setTimeout(() => {
             this.activeEpisodes.delete(episodeKey);
             this.emitEpisode(episode, true);
@@ -325,7 +323,7 @@ export class AiDetectorService implements OnModuleInit, OnModuleDestroy {
       bboxes: ep.bestBboxes,
       detectedAt: new Date(ep.startedAt).toISOString(),
       endedAt: new Date(ep.lastSeenAt).toISOString(),
-      snapshotBase64: ep.bestSnapshotBase64,
+      snapshotBuffer: ep.bestSnapshotBuffer,
     });
   }
 }

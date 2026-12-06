@@ -75,6 +75,10 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
     return this.processes.has(cameraId);
   }
 
+  public getActiveCameraIds(): string[] {
+    return Array.from(this.processes.keys());
+  }
+
   /**
    * Resuelve el codificador de video disponible:
    * Prioriza h264_v4l2m2m (Hardware V4L2 M2M) si está disponible y validado por smoke-test.

@@ -9,6 +9,8 @@ import * as net from 'net';
 export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(GatewaySignalingService.name);
   private socket: Socket;
+  private disconnectGraceTimer: NodeJS.Timeout | null = null;
+  private readonly DISCONNECT_GRACE_MS = 15000;
 
   constructor(
     private ffmpegStreamerService: FfmpegStreamerService,
@@ -60,16 +62,31 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
     });
 
     this.socket.on('connect', () => {
+      if (this.disconnectGraceTimer) {
+        clearTimeout(this.disconnectGraceTimer);
+        this.disconnectGraceTimer = null;
+        this.logger.log('Reconexión completada dentro del período de gracia. Manteniendo streams FFmpeg activos sin cortes.');
+      }
+
       this.logger.log('Conectado con éxito al backend principal. Registrando Gateway...');
 
-      // Registrar este cliente como una puerta de enlace de medios local
-      // Las cámaras ahora se gestionan desde el backend BD
-      this.socket.emit('register-gateway');
+      // Informar qué cámaras ya siguen transmitiendo activamente para evitar reinicios innecesarios
+      const activeCameraIds = this.ffmpegStreamerService.getActiveCameraIds();
+      this.socket.emit('register-gateway', { activeCameraIds });
     });
 
     this.socket.on('disconnect', (reason) => {
-      this.logger.warn(`Desconectado del backend principal: ${reason}. Deteniendo streams FFmpeg activos para evitar envíos huérfanos.`);
-      this.ffmpegStreamerService.stopAllStreams();
+      this.logger.warn(`Desconectado del backend principal: ${reason}. Esperando ${this.DISCONNECT_GRACE_MS / 1000}s de gracia antes de detener streams FFmpeg...`);
+      if (this.disconnectGraceTimer) {
+        clearTimeout(this.disconnectGraceTimer);
+      }
+      this.disconnectGraceTimer = setTimeout(() => {
+        this.disconnectGraceTimer = null;
+        if (!this.socket || !this.socket.connected) {
+          this.logger.warn(`Sin reconexión tras ${this.DISCONNECT_GRACE_MS / 1000}s. Deteniendo streams FFmpeg activos para evitar envíos huérfanos.`);
+          this.ffmpegStreamerService.stopAllStreams();
+        }
+      }, this.DISCONNECT_GRACE_MS);
     });
 
     this.ffmpegStreamerService.onStreamFailed = (failure) => {
@@ -157,6 +174,10 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleDestroy() {
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
     if (this.socket) {
       this.socket.disconnect();
     }

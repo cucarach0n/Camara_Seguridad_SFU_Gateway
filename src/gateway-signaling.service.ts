@@ -72,9 +72,9 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
       this.ffmpegStreamerService.stopAllStreams();
     });
 
-    this.ffmpegStreamerService.onStreamFailed = (cameraId) => {
+    this.ffmpegStreamerService.onStreamFailed = (failure) => {
       if (this.socket && this.socket.connected) {
-        this.socket.emit('gateway-stream-failed', { cameraId });
+        this.socket.emit('gateway-stream-failed', failure);
       }
     };
 

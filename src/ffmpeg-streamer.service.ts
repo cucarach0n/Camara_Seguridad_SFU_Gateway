@@ -13,6 +13,22 @@ export interface VideoQualityConfig {
   preset?: string;
 }
 
+export interface StreamFailureInfo {
+  cameraId: string;
+  reason: string;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  transport: 'tcp' | 'udp';
+  encoder: VideoEncoder;
+  sawCseqDesync: boolean;
+  receivedFrames: boolean;
+  uptimeMs: number;
+  spawnError?: string | null;
+  probeError?: string | null;
+  lastStderr: string[];
+  timestamp: string;
+}
+
 @Injectable()
 export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(FfmpegStreamerService.name);
@@ -23,11 +39,26 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
   private retryCounts = new Map<string, number>();
   private readonly MAX_RETRIES = 0; // Fail-fast: Notificar al backend para que destruya y recree el PlainTransport sin congelar WebRTC
   private readonly RETRY_DELAY_MS = 3000;
-  public onStreamFailed?: (cameraId: string) => void;
+  public onStreamFailed?: (failure: StreamFailureInfo) => void;
   private activeEncoder: VideoEncoder = 'libx264';
 
   private maskRtspUrl(url: string): string {
     return url.replace(/(rtsp:\/\/)([^/@\s]+)@/gi, '$1***@');
+  }
+
+  private isBannerOrProgressLine(line: string): boolean {
+    if (!line) return true;
+    if (/^frame=/i.test(line) || /\bspeed=\s*/i.test(line) || /^size=\s*/i.test(line)) return true;
+    if (/^(ffmpeg version|built with|configuration:|lib(av|sw|postproc)\w+\s+\d|Metadata:|Duration:|Stream mapping:|Press \[q\]|Input #|Output #|Stream #)/i.test(line)) {
+      return true;
+    }
+    return false;
+  }
+
+  private isLikelyErrorLine(line: string): boolean {
+    return /(error|failed|timed?\s*out|timeout|connection\s+(refused|reset|closed)|broken pipe|server returned|401\b|403\b|404\b|454\b|461\b|500\b|503\b|cseq\s+\d+\s+expected|invalid data|end of file|i\/o error|no route to host|network is unreachable|conversion failed|immediate exit|unable to|could not|cannot|not found|unauthorized|permission denied|killed|out of memory)/i.test(
+      line,
+    );
   }
 
   constructor(private readonly aiDetectorService: AiDetectorService) {}
@@ -186,7 +217,10 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
    * Analiza en una sola conexión RTSP si hay audio, el códec de video y los FPS reales de la cámara.
    * Si ffprobe falla temporalmente, reutiliza el último perfil válido en caché para no perder el audio.
    */
-  private async probeStream(cameraId: string, rtspUrl: string): Promise<{ hasAudio: boolean; videoCodec: string; inputFps: number }> {
+  private async probeStream(
+    cameraId: string,
+    rtspUrl: string,
+  ): Promise<{ hasAudio: boolean; videoCodec: string; inputFps: number; probeError: string | null }> {
     return new Promise((resolve) => {
       const args = [
         '-rtsp_transport', 'tcp',
@@ -199,19 +233,21 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
       const safeArgs = args.map((a) => (a === rtspUrl ? this.maskRtspUrl(a) : a));
       this.logger.log(`Probing RTSP stream (TCP): ffprobe ${safeArgs.join(' ')}`);
 
-      const fallback = () => {
+      const fallback = (probeError: string | null) => {
         const cached = this.probeCache.get(cameraId);
         if (cached && cached.rtspUrl === rtspUrl) {
           this.logger.warn(`FFprobe falló/timeout para cámara ${cameraId}. Reutilizando último perfil válido en caché (video=${cached.videoCodec}, fps=${cached.inputFps.toFixed(2)}, audio=${cached.hasAudio}).`);
-          return { hasAudio: cached.hasAudio, videoCodec: cached.videoCodec, inputFps: cached.inputFps };
+          return { hasAudio: cached.hasAudio, videoCodec: cached.videoCodec, inputFps: cached.inputFps, probeError };
         }
-        return { hasAudio: false, videoCodec: 'h264', inputFps: 0 };
+        return { hasAudio: false, videoCodec: 'h264', inputFps: 0, probeError };
       };
 
-      execFile('ffprobe', args, { timeout: 7000 }, (err, stdout) => {
+      execFile('ffprobe', args, { timeout: 7000 }, (err, stdout, stderr) => {
         if (err) {
-          this.logger.warn(`FFprobe falló o superó el tiempo límite para cámara ${cameraId}: ${this.maskRtspUrl(err.message)}`);
-          resolve(fallback());
+          const stderrMsg = stderr ? this.maskRtspUrl(stderr.toString().trim()) : '';
+          const maskedErr = stderrMsg || this.maskRtspUrl(err.message);
+          this.logger.warn(`FFprobe falló o superó el tiempo límite para cámara ${cameraId}: ${maskedErr}`);
+          resolve(fallback(maskedErr.slice(0, 300)));
           return;
         }
         try {
@@ -232,9 +268,9 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
 
           this.probeCache.set(cameraId, { hasAudio, videoCodec, inputFps, rtspUrl });
           this.logger.log(`Resultado FFprobe: video=${videoCodec}, fps=${inputFps ? inputFps.toFixed(2) : 'desconocido'}, audio=${hasAudio}`);
-          resolve({ hasAudio, videoCodec, inputFps });
+          resolve({ hasAudio, videoCodec, inputFps, probeError: null });
         } catch {
-          resolve(fallback());
+          resolve(fallback('Respuesta JSON inválida de ffprobe'));
         }
       });
     });
@@ -264,7 +300,7 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
     const aiFps = Math.max(1, Math.min(3, Math.round(Number(aiConfig?.fps) || 1)));
 
     this.logger.log(`Analizando flujo RTSP de la cámara ${camIdStr} (${this.maskRtspUrl(rtspUrl)})...`);
-    const { hasAudio: streamHasAudio, videoCodec, inputFps } = await this.probeStream(camIdStr, rtspUrl);
+    const { hasAudio: streamHasAudio, videoCodec, inputFps, probeError } = await this.probeStream(camIdStr, rtspUrl);
 
     // Si llegó otra orden de inicio o una detención mientras corría ffprobe, abortar para no crear procesos zombis
     if (this.streamGenerations.get(camIdStr) !== myGen) {
@@ -360,7 +396,32 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
 
     let sawCseqDesync = false;
     let receivedFrames = false;
+    let spawnError: string | null = null;
+    let lastErrorLine: string | null = null;
+    const stderrBuffer: string[] = [];
+    let stderrRemainder = '';
     const spawnedAt = Date.now();
+
+    const recordStderrLine = (rawLine: string) => {
+      const sanitized = this.maskRtspUrl(rawLine.trim());
+      if (!sanitized) return;
+      if (sanitized.includes('frame=')) {
+        receivedFrames = true;
+      }
+      if (/CSeq\s+\d+\s+expected/i.test(sanitized)) {
+        sawCseqDesync = true;
+      }
+      if (!this.isBannerOrProgressLine(sanitized)) {
+        const clipped = sanitized.slice(0, 400);
+        stderrBuffer.push(clipped);
+        if (stderrBuffer.length > 12) {
+          stderrBuffer.shift();
+        }
+        if (this.isLikelyErrorLine(clipped)) {
+          lastErrorLine = clipped;
+        }
+      }
+    };
 
     ffmpegProcess.stderr?.on('data', (data) => {
       const msg = data.toString();
@@ -370,6 +431,14 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
       if (/CSeq\s+\d+\s+expected/i.test(msg)) {
         sawCseqDesync = true;
       }
+
+      const combined = stderrRemainder + msg;
+      const lines = combined.split(/\r\n|\n|\r/);
+      stderrRemainder = lines.pop() || '';
+      for (const line of lines) {
+        recordStderrLine(line);
+      }
+
       // Filtrar estadísticas ruidosas y enmascarar credenciales RTSP
       if (!msg.includes('frame=') && !msg.includes('speed=')) {
         this.logger.warn(`[FFmpeg-cam-${camIdStr}]: ${this.maskRtspUrl(msg.trim())}`);
@@ -377,6 +446,12 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
     });
 
     ffmpegProcess.on('close', (code, signal) => {
+      if (stderrRemainder.trim()) {
+        recordStderrLine(stderrRemainder);
+        stderrRemainder = '';
+      }
+
+      const uptimeMs = Date.now() - spawnedAt;
       this.logger.warn(`El proceso FFmpeg de la cámara ${camIdStr} se cerró con código: ${code}${signal ? ` (señal: ${signal})` : ''}`);
 
       const processInfo = this.processes.get(camIdStr);
@@ -385,25 +460,55 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
         this.aiDetectorService.clearCamera(camIdStr);
         this.processes.delete(camIdStr);
 
+        let fallbackNote: string | null = null;
         // Fallback adaptativo TCP <-> UDP para cámaras con desincronización de CSeq (ej. EZVIZ/Hikvision)
         if (rtspTransport === 'tcp' && sawCseqDesync) {
           this.preferredTransport.set(camIdStr, 'udp');
+          fallbackNote = 'Desincronización RTSP CSeq en TCP (cambiando a UDP)';
           this.logger.warn(
             `Desincronización RTSP CSeq detectada en TCP para cámara ${camIdStr}. Se usará transporte UDP en la próxima reconexión para aislar el canal de control.`
           );
-        } else if (rtspTransport === 'udp' && !receivedFrames && Date.now() - spawnedAt < 15000) {
+        } else if (rtspTransport === 'udp' && !receivedFrames && uptimeMs < 15000) {
           this.preferredTransport.set(camIdStr, 'tcp');
+          fallbackNote = 'Sin fotogramas recibidos en transporte UDP (revirtiendo a TCP)';
           this.logger.warn(
             `Transporte UDP no recibió fotogramas en cámara ${camIdStr}. Revirtiendo automáticamente a TCP.`
           );
         }
 
+        const lastBuffered = stderrBuffer.length > 0 ? stderrBuffer[stderrBuffer.length - 1] : null;
+        const reason = (
+          spawnError ||
+          fallbackNote ||
+          lastErrorLine ||
+          lastBuffered ||
+          (probeError && uptimeMs < 15000 ? `FFprobe falló: ${probeError}` : null) ||
+          `FFmpeg terminó inesperadamente (code=${code ?? 'null'}, signal=${signal ?? 'none'})`
+        ).slice(0, 260);
+
+        const failureInfo: StreamFailureInfo = {
+          cameraId: camIdStr,
+          reason,
+          exitCode: code,
+          signal,
+          transport: rtspTransport,
+          encoder: this.activeEncoder,
+          sawCseqDesync,
+          receivedFrames,
+          uptimeMs,
+          spawnError,
+          probeError,
+          lastStderr: [...stderrBuffer],
+          timestamp: new Date().toISOString(),
+        };
+
         // Cierre no intencional (stopStreaming no fue llamado). Intentar recuperación.
-        this.handleRestart(camIdStr, processInfo);
+        this.handleRestart(camIdStr, processInfo, failureInfo);
       }
     });
 
     ffmpegProcess.on('error', (err) => {
+      spawnError = this.maskRtspUrl(err.message);
       this.logger.error(`Error en el proceso FFmpeg de la cámara ${camIdStr}:`, err);
     });
 
@@ -513,7 +618,11 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
     this.terminateProcess(camIdStr);
   }
 
-  private handleRestart(cameraId: string, info: { rtspUrl: string; backendIp: string; videoPort: number; audioPort: number; videoConfig?: VideoQualityConfig; aiConfig?: AiDetectionConfig }) {
+  private handleRestart(
+    cameraId: string,
+    info: { rtspUrl: string; backendIp: string; videoPort: number; audioPort: number; videoConfig?: VideoQualityConfig; aiConfig?: AiDetectionConfig },
+    failureInfo: StreamFailureInfo,
+  ) {
     const retries = this.retryCounts.get(cameraId) || 0;
     if (retries < this.MAX_RETRIES) {
       this.retryCounts.set(cameraId, retries + 1);
@@ -524,9 +633,9 @@ export class FfmpegStreamerService implements OnModuleInit, OnModuleDestroy {
         }
       }, this.RETRY_DELAY_MS);
     } else {
-      this.logger.warn(`Notificando fallo de stream de cámara ${cameraId} al backend para reinicio limpio.`);
+      this.logger.warn(`Notificando fallo de stream de cámara ${cameraId} al backend para reinicio limpio. Motivo: ${failureInfo.reason}`);
       if (this.onStreamFailed) {
-        this.onStreamFailed(cameraId);
+        this.onStreamFailed(failureInfo);
       }
     }
   }

@@ -1,7 +1,8 @@
 import { Injectable, Logger, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { io, Socket } from 'socket.io-client';
-import { FfmpegStreamerService } from './ffmpeg-streamer.service';
+import { FfmpegStreamerService, VideoQualityConfig, AiDetectionConfig } from './ffmpeg-streamer.service';
 import { OnvifService, OnvifDeviceConfig } from './onvif.service';
+import { AiDetectorService } from './ai/ai-detector.service';
 import { exec } from 'child_process';
 import * as net from 'net';
 
@@ -9,10 +10,13 @@ import * as net from 'net';
 export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(GatewaySignalingService.name);
   private socket: Socket;
+  private disconnectGraceTimer: NodeJS.Timeout | null = null;
+  private readonly DISCONNECT_GRACE_MS = 15000;
 
   constructor(
     private ffmpegStreamerService: FfmpegStreamerService,
     private onvifService: OnvifService,
+    private aiDetectorService: AiDetectorService,
   ) { }
 
   /**
@@ -60,29 +64,57 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
     });
 
     this.socket.on('connect', () => {
+      if (this.disconnectGraceTimer) {
+        clearTimeout(this.disconnectGraceTimer);
+        this.disconnectGraceTimer = null;
+        this.logger.log('Reconexión completada dentro del período de gracia. Manteniendo streams FFmpeg activos sin cortes.');
+      }
+
       this.logger.log('Conectado con éxito al backend principal. Registrando Gateway...');
 
-      // Registrar este cliente como una puerta de enlace de medios local
-      // Las cámaras ahora se gestionan desde el backend BD
-      this.socket.emit('register-gateway');
+      // Informar qué cámaras ya siguen transmitiendo activamente para evitar reinicios innecesarios
+      const activeCameraIds = this.ffmpegStreamerService.getActiveCameraIds();
+      this.socket.emit('register-gateway', { activeCameraIds });
     });
 
     this.socket.on('disconnect', (reason) => {
-      this.logger.warn(`Desconectado del backend principal: ${reason}`);
+      this.logger.warn(`Desconectado del backend principal: ${reason}. Esperando ${this.DISCONNECT_GRACE_MS / 1000}s de gracia antes de detener streams FFmpeg...`);
+      if (this.disconnectGraceTimer) {
+        clearTimeout(this.disconnectGraceTimer);
+      }
+      this.disconnectGraceTimer = setTimeout(() => {
+        this.disconnectGraceTimer = null;
+        if (!this.socket || !this.socket.connected) {
+          this.logger.warn(`Sin reconexión tras ${this.DISCONNECT_GRACE_MS / 1000}s. Deteniendo streams FFmpeg activos para evitar envíos huérfanos.`);
+          this.ffmpegStreamerService.stopAllStreams();
+        }
+      }, this.DISCONNECT_GRACE_MS);
     });
 
-    this.ffmpegStreamerService.onStreamFailed = (cameraId) => {
+    this.ffmpegStreamerService.onStreamFailed = (failure) => {
       if (this.socket && this.socket.connected) {
-        this.socket.emit('gateway-stream-failed', { cameraId });
+        this.socket.emit('gateway-stream-failed', failure);
+      }
+    };
+
+    this.aiDetectorService.onDetectionEvent = (payload) => {
+      if (this.socket && this.socket.connected) {
+        this.socket.emit('ai-detection-event', payload);
+      }
+    };
+
+    this.aiDetectorService.onLiveBoxes = (payload) => {
+      if (this.socket && this.socket.connected) {
+        this.socket.emit('ai-live-boxes', payload);
       }
     };
 
     // Escuchar solicitudes de activación de streams de cámara
     this.socket.on('start-rtsp-stream', async (
-      data: { cameraId: string; rtspUrl: string; videoPort: number; audioPort: number; backendIp: string },
+      data: { cameraId: string; rtspUrl: string; videoPort: number; audioPort: number; backendIp: string; videoConfig?: VideoQualityConfig; aiConfig?: AiDetectionConfig },
       ack
     ) => {
-      this.logger.log(`Recibida orden de inicio de streaming: ${JSON.stringify(data)}`);
+      this.logger.log(`Recibida orden de inicio de streaming: ${JSON.stringify({ ...data, rtspUrl: '***' })}`);
 
       let backendHost = data.backendIp || '127.0.0.1';
       if (backendHost === '0.0.0.0' && process.env.BACKEND_URL) {
@@ -95,15 +127,17 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
         }
       }
       try {
-        const hasAudio = await this.ffmpegStreamerService.startStreaming(
+        const result = await this.ffmpegStreamerService.startStreaming(
           data.cameraId,
           data.rtspUrl,
           backendHost,
           data.videoPort,
-          data.audioPort
+          data.audioPort,
+          data.videoConfig,
+          data.aiConfig,
         );
         if (typeof ack === 'function') {
-          ack({ hasAudio });
+          ack(result);
         }
       } catch (err) {
         this.logger.error(`Error al iniciar stream de cámara ${data.cameraId}:`, err);
@@ -125,12 +159,12 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
       if (!Array.isArray(cameras) || cameras.length === 0) return;
 
       const results = await Promise.all(cameras.map(async (cam) => {
-            const camIdStr = String(cam.id);
+        const camIdStr = String(cam.id);
 
-            // 1. Si la cámara ya está transmitiendo activamente con FFmpeg, está online
-            if (this.ffmpegStreamerService.isStreamActive(camIdStr)) {
-              return { id: camIdStr, isOnline: true };
-            }
+        // 1. Si la cámara ya está transmitiendo activamente con FFmpeg, está online
+        if (this.ffmpegStreamerService.isStreamActive(camIdStr)) {
+          return { id: camIdStr, isOnline: true };
+        }
 
         // 2. Si no está transmitiendo, verificar si el puerto TCP RTSP está abierto (sin abrir sesión de video)
         const isOnline = await this.checkCameraTcp(cam.rtspUrl);
@@ -264,6 +298,10 @@ export class GatewaySignalingService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleDestroy() {
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
     if (this.socket) {
       this.socket.disconnect();
     }
